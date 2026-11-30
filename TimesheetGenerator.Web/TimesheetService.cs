@@ -1,9 +1,12 @@
 using System;
+using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Threading.Tasks;
 using ClosedXML.Excel;
+using DocumentFormat.OpenXml.Packaging;
+using Xdr = DocumentFormat.OpenXml.Drawing.Spreadsheet;
 
 namespace TimesheetGenerator.Web
 {
@@ -17,7 +20,8 @@ namespace TimesheetGenerator.Web
         }
 
         // ====== DATA CONSTANTS ======
-        private const string ProjectName = "Staff Augmentation";
+        public const string ProjectName = "Staff Augmentation";
+        private const string SignaturePictureName = "Employee Signature";
 
         // ====== COLORS ======
         private static readonly XLColor HeaderBg = XLColor.FromHtml("#963634"); // Dark Red/Brown
@@ -41,13 +45,30 @@ namespace TimesheetGenerator.Web
             {
                 using var imageStream = new MemoryStream(signatureImage);
                 var picture = ws.AddPicture(imageStream).WithPlacement(ClosedXML.Excel.Drawings.XLPicturePlacement.Move);
-                picture.Name = "Employee Signature";
-                // Leave padding inside the merged C:E line and preserve the ink's aspect ratio.
-                var scale = Math.Min(1d, Math.Min(220d / picture.OriginalWidth, 44d / picture.OriginalHeight));
+                picture.Name = SignaturePictureName;
+                // Size the cropped ink against the worksheet line, independently of the drawing device.
+                const int padding = 6;
+                const int rowHeightPixels = 72;
+                var signatureLine = employeeSignatureCell.MergedRange()!;
+                var lineWidth = ws.Columns(signatureLine.FirstColumn().ColumnNumber(),
+                    signatureLine.LastColumn().ColumnNumber()).Sum(ColumnWidthInPixels);
+                var scale = Math.Min((double)(lineWidth - 2 * padding) / picture.OriginalWidth,
+                    (double)(rowHeightPixels - 2 * padding) / picture.OriginalHeight);
+                // Limit magnification for very small marks.
+                scale = Math.Min(2, scale);
                 var width = Math.Max(1, (int)Math.Round(picture.OriginalWidth * scale));
                 var height = Math.Max(1, (int)Math.Round(picture.OriginalHeight * scale));
-                employeeSignatureCell.WorksheetRow().Height = 39;
-                picture.MoveTo(employeeSignatureCell, 4, 48 - height).WithSize(width, height);
+                employeeSignatureCell.WorksheetRow().Height = rowHeightPixels * 72d / 96;
+                var endCell = employeeSignatureCell;
+                var endX = padding + width;
+                while (endX >= ColumnWidthInPixels(endCell.WorksheetColumn()))
+                {
+                    endX -= ColumnWidthInPixels(endCell.WorksheetColumn());
+                    endCell = endCell.CellRight();
+                }
+                var bottom = rowHeightPixels - padding;
+                picture.WithSize(width, height).MoveTo(employeeSignatureCell, new Point(padding, bottom - height),
+                    endCell, new Point(endX, bottom));
             }
             else if (!string.IsNullOrWhiteSpace(signatureText))
             {
@@ -57,6 +78,15 @@ namespace TimesheetGenerator.Web
                 employeeSignatureCell.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
                 employeeSignatureCell.Style.Alignment.ShrinkToFit = true;
                 employeeSignatureCell.WorksheetRow().Height = 24;
+            }
+            if (signatureImage is not null || !string.IsNullOrWhiteSpace(signatureText))
+            {
+                var status = employeeSignatureCell.MergedRange()!.LastCell().CellRight();
+                status.Value = "Signed";
+                status.Style.Font.Bold = true;
+                status.Style.Font.FontColor = XLColor.FromHtml("#285640");
+                status.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+                status.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
             }
 
             // 3. Print Settings
@@ -71,7 +101,37 @@ namespace TimesheetGenerator.Web
             
             using var ms = new MemoryStream();
             wb.SaveAs(ms);
+            if (signatureImage is not null)
+                SetSignatureDrawingPosition(ms, employeeSignatureCell);
             return ms.ToArray();
+        }
+
+        private static int ColumnWidthInPixels(IXLColumn column)
+        {
+            // The template uses Calibri 11 at 96 dpi: 7 px per character plus 5 px padding.
+            return (int)Math.Round(column.Width * 7 + 5);
+        }
+
+        private static void SetSignatureDrawingPosition(MemoryStream stream, IXLCell cell)
+        {
+            // ClosedXML writes the picture transform at (0,0). Some mobile previews
+            // use that transform, while Excel uses the worksheet cell markers.
+            stream.Position = 0;
+            using var document = SpreadsheetDocument.Open(stream, true);
+            var drawing = document.WorkbookPart!.WorksheetParts.Single().DrawingsPart!.WorksheetDrawing;
+            var anchor = drawing.Elements<Xdr.TwoCellAnchor>().Single(a =>
+                a.GetFirstChild<Xdr.Picture>()?.NonVisualPictureProperties?.NonVisualDrawingProperties?.Name?.Value == SignaturePictureName);
+            anchor.EditAs = Xdr.EditAsValues.OneCell;
+            var marker = anchor.FromMarker!;
+            var offset = anchor.GetFirstChild<Xdr.Picture>()!.ShapeProperties!.Transform2D!.Offset!;
+            var ws = cell.Worksheet;
+            var left = ws.Columns(1, cell.Address.ColumnNumber - 1).Sum(ColumnWidthInPixels);
+            var top = ws.Rows(1, cell.Address.RowNumber - 1).Sum(row => row.Height);
+            const long emusPerPixel = 9525;
+            const long emusPerPoint = 12700;
+            offset.X = left * emusPerPixel + long.Parse(marker.ColumnOffset!.Text, CultureInfo.InvariantCulture);
+            offset.Y = (long)Math.Round(top * emusPerPoint) + long.Parse(marker.RowOffset!.Text, CultureInfo.InvariantCulture);
+            drawing.Save();
         }
 
         private async Task BuildLayoutAsync(IXLWorksheet ws, int year, int month, string employeeName, string employeeRole)
@@ -130,6 +190,35 @@ namespace TimesheetGenerator.Web
             ws.Range(row, 3, row, 8).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Left;
         }
 
+        public record TimesheetDay(string Day, string Date, string Present, string TimeIn, string TimeOut,
+            string Note, DateKind Kind)
+        {
+            public bool CountsAsDayOff => Kind is DateKind.Leave or DateKind.Mission;
+        }
+
+        public static IEnumerable<TimesheetDay> GetDays(int year, int month,
+            Dictionary<DateOnly, (DateKind Kind, LeaveType? LeaveKind)> customDates)
+        {
+            for (int day = 1; day <= DateTime.DaysInMonth(year, month); day++)
+            {
+                var date = new DateOnly(year, month, day);
+                customDates.TryGetValue(date, out var entry);
+                var kind = entry.Kind;
+                if (kind == DateKind.None && date.DayOfWeek is DayOfWeek.Friday or DayOfWeek.Saturday)
+                    kind = DateKind.Weekend;
+                var present = kind is not (DateKind.Weekend or DateKind.Holiday or DateKind.Leave);
+                var note = kind switch
+                {
+                    DateKind.Holiday => "Public Holiday",
+                    DateKind.Leave => entry.LeaveKind == LeaveType.Casual ? "Casual Leave" : "Annual Leave",
+                    DateKind.Mission => "Mission",
+                    _ => ""
+                };
+                yield return new TimesheetDay(date.ToString("dddd"), date.ToString("d-MMM-yyyy"),
+                    present ? "1" : "0", present ? "7:00" : "", present ? "15:00" : "", note, kind);
+            }
+        }
+
         private IXLCell FillTimesheetData(IXLWorksheet ws, int year, int month, string employeeName, string employeeRole, string approverName, string approverRole, Dictionary<DateOnly, (DateKind Kind, LeaveType? LeaveKind)> customDates)
         {
             // Stylistic Red Bar
@@ -172,24 +261,23 @@ namespace TimesheetGenerator.Web
             int currentRow = startRow;
             int daysOffCount = 0; // Leave + Mission only (Weekend and Public Holiday excluded)
 
-            for (int day = 1; day <= daysInMonth; day++)
+            foreach (var day in GetDays(year, month, customDates))
             {
-                var date = new DateTime(year, month, day);
-                var dateOnly = DateOnly.FromDateTime(date);
-                bool isWeekend = date.DayOfWeek == DayOfWeek.Friday || date.DayOfWeek == DayOfWeek.Saturday;
-
-                customDates.TryGetValue(dateOnly, out var over);
-                var kind = over.Kind;
-                if (isWeekend && kind == DateKind.None) kind = DateKind.Weekend;
-
-                ws.Cell(currentRow, 2).Value = date.ToString("dddd");
-                ws.Cell(currentRow, 3).Value = date.ToString("d-MMM-yyyy");
+                ws.Cell(currentRow, 2).Value = day.Day;
+                ws.Cell(currentRow, 3).Value = day.Date;
+                ws.Cell(currentRow, 4).Value = day.Present;
+                if (day.TimeIn.Length > 0)
+                {
+                    ws.Cell(currentRow, 5).Value = day.TimeIn;
+                    ws.Cell(currentRow, 6).Value = day.TimeOut;
+                }
+                if (day.Note.Length > 0) ws.Cell(currentRow, 8).Value = day.Note;
 
                 var row = ws.Range(currentRow, 2, currentRow, 8);
                 row.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
 
                 // Apply row color based on date kind
-                var fillColor = kind switch
+                var fillColor = day.Kind switch
                 {
                     DateKind.Weekend  => WeekendFill,
                     DateKind.Holiday  => HolidayFill,
@@ -199,23 +287,7 @@ namespace TimesheetGenerator.Web
                 if (fillColor != XLColor.NoColor)
                     row.Style.Fill.BackgroundColor = fillColor;
 
-                // Write note into the Note column (H)
-                if (kind == DateKind.Holiday) ws.Cell(currentRow, 8).Value = "Public Holiday";
-                else if (kind == DateKind.Leave)   ws.Cell(currentRow, 8).Value = over.LeaveKind == LeaveType.Casual ? "Casual Leave" : "Annual Leave";
-                else if (kind == DateKind.Mission) ws.Cell(currentRow, 8).Value = "Mission";
-
-                if (kind == DateKind.Weekend || kind == DateKind.Holiday || kind == DateKind.Leave)
-                {
-                    ws.Cell(currentRow, 4).Value = "0";
-                }
-                else
-                {
-                    ws.Cell(currentRow, 4).Value = "1";
-                    ws.Cell(currentRow, 5).Value = "7:00";
-                    ws.Cell(currentRow, 6).Value = "15:00";
-                }
-
-                if (kind == DateKind.Leave || kind == DateKind.Mission)
+                if (day.CountsAsDayOff)
                     daysOffCount++;
 
                 currentRow++;

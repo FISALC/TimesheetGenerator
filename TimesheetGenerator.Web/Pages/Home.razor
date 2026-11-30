@@ -26,8 +26,7 @@
         {
             <LeaveRequestForm />
         }
-        else
-        {
+        <div hidden="@(ActiveTab != "timesheet")">
 
         @if (!string.IsNullOrEmpty(ErrorMessage))
         {
@@ -45,6 +44,60 @@
                     <input class="form-control ts-input" placeholder="e.g., Mohammed Fisal" @bind="EmployeeName" />
                     <input class="form-control ts-input" placeholder="e.g., Software Developer" @bind="EmployeeRole" />
                 </div>
+                <label class="ts-field-label ts-signature-method">
+                    Employee signature (optional)
+                    <select class="form-select ts-input" @bind="SignatureMethod" @bind:after="ResetUpload">
+                        <option value="none">Leave unsigned</option>
+                        <option value="draw">Draw signature</option>
+                        <option value="type">Type signature</option>
+                        @if (SignatureUploadsEnabled)
+                        {
+                            <option value="upload">Upload signature image</option>
+                        }
+                    </select>
+                </label>
+                <div hidden="@(SignatureMethod != "draw")">
+                    <p class="ts-signature-hint" id="draw-signature-hint">Sign in the box with your mouse, finger, or pen.</p>
+                    <timesheet-signature @ref="SignaturePad"></timesheet-signature>
+                </div>
+                @if (SignatureMethod == "type")
+                {
+                    <label class="ts-field-label ts-signature-method">
+                        Signature text
+                        <input class="form-control ts-input" @bind="TypedSignature" maxlength="100" />
+                    </label>
+                }
+                else if (SignatureUploadsEnabled && SignatureMethod == "upload")
+                {
+                    <label class="ts-field-label ts-signature-method">
+                        Signature image (PNG or JPEG, up to 5 MB)
+                        <input @key="UploadInputKey" type="file" accept="image/png,image/jpeg,.png,.jpg,.jpeg"
+                               @ref="SignatureFileInput" @onchange="() => ReadSignatureUpload(true)" />
+                    </label>
+                    <details @key="UploadInputKey" class="ts-region-picker" hidden="@(!HasSignatureSource)">
+                        <summary>Select signature area</summary>
+                        <p class="ts-signature-hint">Drag a box around your signature to exclude other writing.</p>
+                        <signature-region @ref="SignatureRegion" @onchange="() => ReadSignatureUpload(false)"></signature-region>
+                        <button type="button" class="ts-clear-signature" @onclick="() => ReadSignatureUpload(true)">Use full image</button>
+                    </details>
+                    @if (IsReadingUpload)
+                    {
+                        <p class="ts-signature-hint" role="status">Reading image…</p>
+                    }
+                    else if (UploadError is not null)
+                    {
+                        <p class="validation-message" role="alert">@UploadError</p>
+                    }
+                    else if (UploadPreview is not null)
+                    {
+                        <p class="ts-signature-hint">Signature as it will appear on the timesheet</p>
+                        <img class="ts-signature-preview" src="@UploadPreview" alt="Extracted employee signature" />
+                    }
+                    @if (HasSignatureSource)
+                    {
+                        <button class="ts-clear-signature" type="button" @onclick="ResetUpload">Remove image</button>
+                    }
+                }
             </section>
 
             <section class="ts-section ts-panel">
@@ -132,7 +185,7 @@
         </details>
 
         <div class="ts-actions">
-            <button class="ts-generate-btn" @onclick="GenerateTimesheet" disabled="@IsProcessing">
+            <button class="ts-generate-btn" @onclick="GenerateTimesheet" disabled="@(IsProcessing || IsReadingUpload)">
                 @if (IsProcessing)
                 {
                     <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
@@ -152,7 +205,7 @@
             </button>
         </div>
 
-        }
+        </div>
 
         <p class="ts-footer">&copy; @DateTime.Now.Year &nbsp;FISAL Software&nbsp; &bull; &nbsp;Developed by Mohammed Fisal</p>
     </div>
@@ -312,6 +365,70 @@
         grid-template-columns: 1fr;
         gap: 22px;
         margin-bottom: 22px;
+    }
+
+    .ts-signature-method { margin-top: 12px; }
+    .ts-signature-method input[type=file] { max-width: 100%; min-width: 0; }
+    .ts-region-picker { margin: 8px 0; font-size: 0.85rem; }
+    .ts-region-picker summary { color: #6425a8; cursor: pointer; }
+    signature-region {
+        display: table;
+        position: relative;
+        max-width: 100%;
+        margin-top: 8px;
+        overflow: hidden;
+        touch-action: none;
+        cursor: crosshair;
+    }
+    signature-region canvas { display: block; max-width: 100%; max-height: 280px; }
+    signature-region span {
+        position: absolute;
+        box-sizing: border-box;
+        border: 2px solid #6d28d9;
+        box-shadow: 0 0 0 800px rgba(0, 0, 0, 0.3);
+        pointer-events: none;
+    }
+    .ts-signature-preview {
+        display: block;
+        max-width: 100%;
+        max-height: 76px;
+        margin-top: 10px;
+        background: white;
+    }
+    .ts-signature-hint { margin: 10px 0 6px; font-size: 0.8rem; }
+    timesheet-signature { display: block; }
+    .ts-signature-surface {
+        overflow: hidden;
+        border: 1px solid #a99ab9;
+        border-radius: 8px;
+        background: linear-gradient(#d8d2e0, #d8d2e0) center 75% / 90% 1px no-repeat white;
+    }
+    timesheet-signature canvas {
+        display: block;
+        width: 100%;
+        height: auto;
+        touch-action: none;
+        user-select: none;
+        cursor: crosshair;
+    }
+    .ts-signature-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+    .ts-signature-controls button {
+        min-height: 44px;
+        padding: 4px 10px;
+        border: 1px solid #d9cde4;
+        border-radius: 8px;
+        color: #6425a8;
+        background: #fff;
+        font: inherit;
+        font-size: 0.85rem;
+    }
+    .ts-signature-controls button:disabled { opacity: 0.5; }
+    .ts-clear-signature {
+        background: transparent;
+        color: #6425a8;
+        border: 0;
+        padding: 6px 0;
+        text-decoration: underline;
     }
 
     @@media (min-width: 900px) {
@@ -565,6 +682,59 @@
     private int Month { get; set; } = DateTime.Now.Month;
     private string EmployeeName { get; set; } = "";
     private string EmployeeRole { get; set; } = "";
+    private static readonly bool SignatureUploadsEnabled = false;
+    private string SignatureMethod { get; set; } = "none";
+    private string TypedSignature { get; set; } = "";
+    private ElementReference SignaturePad;
+    private ElementReference SignatureFileInput;
+    private ElementReference SignatureRegion;
+    private bool HasSignatureSource;
+    private string? UploadPreview;
+    private string? UploadError;
+    private bool IsReadingUpload;
+    private int UploadInputKey;
+    private int UploadRevision;
+
+    private void ResetUpload()
+    {
+        UploadRevision++;
+        UploadInputKey++;
+        UploadPreview = null;
+        UploadError = null;
+        IsReadingUpload = false;
+        HasSignatureSource = false;
+    }
+
+    private async Task ReadSignatureUpload(bool useFullImage)
+    {
+        var revision = ++UploadRevision;
+        UploadPreview = null;
+        UploadError = null;
+        IsReadingUpload = true;
+        try
+        {
+            var preview = await JS.InvokeAsync<string?>("timesheetSignature.readUpload", SignatureFileInput, SignatureRegion, useFullImage);
+            if (revision != UploadRevision) return;
+            HasSignatureSource = preview is not null;
+            if (preview == "")
+                UploadError = "No ink found. Select an area containing your signature or choose a clearer image.";
+            else
+                UploadPreview = preview;
+        }
+        catch (JSException)
+        {
+            if (revision == UploadRevision)
+            {
+                HasSignatureSource = false;
+                UploadError = "Choose a readable PNG or JPEG image up to 5 MB.";
+            }
+        }
+        finally
+        {
+            if (revision == UploadRevision) IsReadingUpload = false;
+        }
+    }
+
     private int SelectedApproverIndex { get; set; } = 1;
     private bool IsProcessing { get; set; }
     private string ErrorMessage { get; set; } = "";
@@ -660,8 +830,39 @@
                 .Where(d => d.Kind != DateKind.None)
                 .ToDictionary(d => d.Date, d => (d.Kind, d.LeaveKind));
 
+            byte[]? signatureImage = null;
+            string? signatureText = null;
+            if (SignatureMethod == "draw")
+            {
+                signatureImage = await JS.InvokeAsync<byte[]?>("timesheetSignature.getPng", SignaturePad);
+                if (signatureImage is null)
+                {
+                    ErrorMessage = "Draw your signature or choose Leave unsigned.";
+                    return;
+                }
+            }
+            else if (SignatureMethod == "type")
+            {
+                signatureText = TypedSignature.Trim();
+                if (signatureText.Length == 0)
+                {
+                    ErrorMessage = "Type your signature or choose Leave unsigned.";
+                    return;
+                }
+            }
+
+            else if (SignatureUploadsEnabled && SignatureMethod == "upload")
+            {
+                if (UploadPreview is null)
+                {
+                    ErrorMessage = "Choose a signature image or select Leave unsigned.";
+                    return;
+                }
+                signatureImage = Convert.FromBase64String(UploadPreview["data:image/png;base64,".Length..]);
+            }
+
             var bytes = await TimesheetService.GenerateTimesheetBytesAsync(
-                Year, Month, EmployeeName, EmployeeRole, approverName, approverRole, customDates);
+                Year, Month, EmployeeName, EmployeeRole, approverName, approverRole, customDates, signatureImage, signatureText);
 
             var namePart = string.IsNullOrWhiteSpace(EmployeeName) ? "Timesheet" : SanitizeFileNamePart(EmployeeName);
             var monthName = CultureInfo.CurrentCulture.DateTimeFormat.GetMonthName(Month);

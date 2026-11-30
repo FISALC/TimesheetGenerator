@@ -26,7 +26,8 @@ namespace TimesheetGenerator.Web
         private static readonly XLColor HolidayFill = XLColor.FromHtml("#FFF2CC"); // Light Yellow - public holiday
         private static readonly XLColor MissionFill = XLColor.FromHtml("#E2EFDA"); // Light Green - mission/business trip
 
-        public async Task<byte[]> GenerateTimesheetBytesAsync(int year, int month, string employeeName, string employeeRole, string approverName, string approverRole, Dictionary<DateOnly, (DateKind Kind, LeaveType? LeaveKind)>? customDates = null)
+        public async Task<byte[]> GenerateTimesheetBytesAsync(int year, int month, string employeeName, string employeeRole, string approverName, string approverRole,
+            Dictionary<DateOnly, (DateKind Kind, LeaveType? LeaveKind)>? customDates = null, byte[]? signatureImage = null, string? signatureText = null)
         {
             using var wb = new XLWorkbook();
             var ws = wb.Worksheets.Add("Timesheet");
@@ -35,7 +36,28 @@ namespace TimesheetGenerator.Web
             await BuildLayoutAsync(ws, year, month, employeeName, employeeRole);
 
             // 2. Fill Data (Days, Weekends, Hours)
-            FillTimesheetData(ws, year, month, employeeName, employeeRole, approverName, approverRole, customDates ?? new());
+            var employeeSignatureCell = FillTimesheetData(ws, year, month, employeeName, employeeRole, approverName, approverRole, customDates ?? new());
+            if (signatureImage is not null)
+            {
+                using var imageStream = new MemoryStream(signatureImage);
+                var picture = ws.AddPicture(imageStream).WithPlacement(ClosedXML.Excel.Drawings.XLPicturePlacement.Move);
+                picture.Name = "Employee Signature";
+                // Leave padding inside the merged C:E line and preserve the ink's aspect ratio.
+                var scale = Math.Min(1d, Math.Min(220d / picture.OriginalWidth, 44d / picture.OriginalHeight));
+                var width = Math.Max(1, (int)Math.Round(picture.OriginalWidth * scale));
+                var height = Math.Max(1, (int)Math.Round(picture.OriginalHeight * scale));
+                employeeSignatureCell.WorksheetRow().Height = 39;
+                picture.MoveTo(employeeSignatureCell, 4, 48 - height).WithSize(width, height);
+            }
+            else if (!string.IsNullOrWhiteSpace(signatureText))
+            {
+                employeeSignatureCell.Value = signatureText.Trim();
+                employeeSignatureCell.Style.Font.Italic = true;
+                employeeSignatureCell.Style.Font.FontSize = 14;
+                employeeSignatureCell.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+                employeeSignatureCell.Style.Alignment.ShrinkToFit = true;
+                employeeSignatureCell.WorksheetRow().Height = 24;
+            }
 
             // 3. Print Settings
             ws.PageSetup.PageOrientation = XLPageOrientation.Portrait;
@@ -108,7 +130,7 @@ namespace TimesheetGenerator.Web
             ws.Range(row, 3, row, 8).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Left;
         }
 
-        private void FillTimesheetData(IXLWorksheet ws, int year, int month, string employeeName, string employeeRole, string approverName, string approverRole, Dictionary<DateOnly, (DateKind Kind, LeaveType? LeaveKind)> customDates)
+        private IXLCell FillTimesheetData(IXLWorksheet ws, int year, int month, string employeeName, string employeeRole, string approverName, string approverRole, Dictionary<DateOnly, (DateKind Kind, LeaveType? LeaveKind)> customDates)
         {
             // Stylistic Red Bar
             int redBarRow = 14; // shifted down due to the added Employee Role row
@@ -261,15 +283,16 @@ namespace TimesheetGenerator.Web
             var endMonthDate = new DateTime(year, month, daysInMonth);
             
             // Employee: Selected Name, Selected Role, Prefilled Date
-            CreateSignatureBlock(ws, currentRow, "Employee Signature:", employeeName, employeeRole, "Name:", "Role:", "Signature:", endMonthDate, includeClassification: false);
+            var employeeSignatureCell = CreateSignatureBlock(ws, currentRow, "Employee Signature:", employeeName, employeeRole, "Name:", "Role:", "Signature:", endMonthDate, includeClassification: false);
             
             currentRow += 8; 
             
             // Approver: Selected Name, Selected Role, Prefilled Date
             CreateSignatureBlock(ws, currentRow, "Approver Signature:", approverName, approverRole, "Name:", "Role:", "Signature:", endMonthDate, includeClassification: true);
+            return employeeSignatureCell;
         }
 
-        private void CreateSignatureBlock(IXLWorksheet ws, int startRow, string title, string name, string role, string label1, string label2, string label3, DateTime date, bool includeClassification)
+        private IXLCell CreateSignatureBlock(IXLWorksheet ws, int startRow, string title, string name, string role, string label1, string label2, string label3, DateTime date, bool includeClassification)
         {
             // Title
             ws.Cell(startRow, 2).Value = title;
@@ -308,6 +331,7 @@ namespace TimesheetGenerator.Web
 
             r += 2;
             // Signature Row
+            var signatureCell = ws.Cell(r, 3);
             ws.Cell(r, 2).Value = label3;
             ws.Cell(r, 2).Style.Font.Bold = true;
             ws.Range(r, 3, r, 5).Merge();
@@ -320,6 +344,7 @@ namespace TimesheetGenerator.Web
                 ws.Cell(r, 2).Value = "Classification: Internal - داخلي";
                 ws.Cell(r, 2).Style.Font.FontColor = XLColor.Blue;
             }
+            return signatureCell;
         }
     }
 

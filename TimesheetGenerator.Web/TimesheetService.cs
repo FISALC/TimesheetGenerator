@@ -69,15 +69,6 @@ namespace TimesheetGenerator.Web
                 employeeSignatureCell.Style.Alignment.ShrinkToFit = true;
                 employeeSignatureCell.WorksheetRow().Height = 24;
             }
-            if (signatureImage is not null || !string.IsNullOrWhiteSpace(signatureText))
-            {
-                var status = employeeSignatureCell.MergedRange()!.LastCell().CellRight();
-                status.Value = "Signed";
-                status.Style.Font.Bold = true;
-                status.Style.Font.FontColor = XLColor.FromHtml("#285640");
-                status.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
-                status.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
-            }
 
             // 3. Print Settings
             ws.PageSetup.PageOrientation = XLPageOrientation.Portrait;

@@ -185,6 +185,13 @@
         </details>
 
         <div class="ts-actions">
+            <label class="ts-field-label">
+                File format
+                <select class="form-select ts-input" @bind="ExportFormat" disabled="@IsProcessing">
+                    <option value="xlsx">Excel (.xlsx)</option>
+                    <option value="pdf">PDF (.pdf)</option>
+                </select>
+            </label>
             <button class="ts-generate-btn" @onclick="GenerateTimesheet" disabled="@(IsProcessing || IsReadingUpload)">
                 @if (IsProcessing)
                 {
@@ -642,6 +649,8 @@
         opacity: 0.7;
     }
 
+    .ts-actions { display: grid; gap: 12px; align-items: end; }
+
     @@media (min-width: 900px) {
         .ts-actions {
             display: flex;
@@ -684,6 +693,7 @@
     private string EmployeeRole { get; set; } = "";
     private static readonly bool SignatureUploadsEnabled = false;
     private string SignatureMethod { get; set; } = "none";
+    private string ExportFormat { get; set; } = "xlsx";
     private string TypedSignature { get; set; } = "";
     private ElementReference SignaturePad;
     private ElementReference SignatureFileInput;
@@ -861,16 +871,29 @@
                 signatureImage = Convert.FromBase64String(UploadPreview["data:image/png;base64,".Length..]);
             }
 
-            var bytes = await TimesheetService.GenerateTimesheetBytesAsync(
-                Year, Month, EmployeeName, EmployeeRole, approverName, approverRole, customDates, signatureImage, signatureText);
-
             var namePart = string.IsNullOrWhiteSpace(EmployeeName) ? "Timesheet" : SanitizeFileNamePart(EmployeeName);
             var monthName = CultureInfo.CurrentCulture.DateTimeFormat.GetMonthName(Month);
-            var fileName = $"{namePart}-{monthName}-{Year:0000}.xlsx";
-
-            using var stream = new MemoryStream(bytes);
-            using var streamRef = new DotNetStreamReference(stream);
-            await JS.InvokeVoidAsync("downloadFileFromStream", fileName, streamRef);
+            var fileName = $"{namePart}-{monthName}-{Year:0000}.{ExportFormat}";
+            if (ExportFormat == "pdf")
+            {
+                var days = TimesheetService.GetDays(Year, Month, customDates).ToList();
+                var data = new
+                {
+                    project = TimesheetService.ProjectName, period = $"{monthName} {Year}",
+                    startDate = days[0].Date, endDate = days[^1].Date,
+                    employeeName = EmployeeName, employeeRole = EmployeeRole, approverName, approverRole,
+                    days, daysOff = days.Count(d => d.CountsAsDayOff), signatureText
+                };
+                await JS.InvokeVoidAsync("downloadTimesheetPdf", data, signatureImage, fileName);
+            }
+            else
+            {
+                var bytes = await TimesheetService.GenerateTimesheetBytesAsync(
+                    Year, Month, EmployeeName, EmployeeRole, approverName, approverRole, customDates, signatureImage, signatureText);
+                using var stream = new MemoryStream(bytes);
+                using var streamRef = new DotNetStreamReference(stream);
+                await JS.InvokeVoidAsync("downloadFileFromStream", fileName, streamRef);
+            }
 
             SuccessMessage = "File downloaded successfully!";
         }

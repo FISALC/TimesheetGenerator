@@ -1,5 +1,4 @@
 using System;
-using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Net.Http;
@@ -50,8 +49,7 @@ namespace TimesheetGenerator.Web
                 const int padding = 6;
                 const int rowHeightPixels = 72;
                 var signatureLine = employeeSignatureCell.MergedRange()!;
-                var lineWidth = ws.Columns(signatureLine.FirstColumn().ColumnNumber(),
-                    signatureLine.LastColumn().ColumnNumber()).Sum(ColumnWidthInPixels);
+                var lineWidth = signatureLine.Columns().Sum(col => ColumnWidthInPixels(col.WorksheetColumn()));
                 var scale = Math.Min((double)(lineWidth - 2 * padding) / picture.OriginalWidth,
                     (double)(rowHeightPixels - 2 * padding) / picture.OriginalHeight);
                 // Limit magnification for very small marks.
@@ -59,16 +57,7 @@ namespace TimesheetGenerator.Web
                 var width = Math.Max(1, (int)Math.Round(picture.OriginalWidth * scale));
                 var height = Math.Max(1, (int)Math.Round(picture.OriginalHeight * scale));
                 employeeSignatureCell.WorksheetRow().Height = rowHeightPixels * 72d / 96;
-                var endCell = employeeSignatureCell;
-                var endX = padding + width;
-                while (endX >= ColumnWidthInPixels(endCell.WorksheetColumn()))
-                {
-                    endX -= ColumnWidthInPixels(endCell.WorksheetColumn());
-                    endCell = endCell.CellRight();
-                }
-                var bottom = rowHeightPixels - padding;
-                picture.WithSize(width, height).MoveTo(employeeSignatureCell, new Point(padding, bottom - height),
-                    endCell, new Point(endX, bottom));
+                picture.WithSize(width, height).MoveTo(employeeSignatureCell, signatureLine.LastCell());
             }
             else if (!string.IsNullOrWhiteSpace(signatureText))
             {
@@ -76,6 +65,7 @@ namespace TimesheetGenerator.Web
                 employeeSignatureCell.Style.Font.Italic = true;
                 employeeSignatureCell.Style.Font.FontSize = 14;
                 employeeSignatureCell.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+                employeeSignatureCell.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
                 employeeSignatureCell.Style.Alignment.ShrinkToFit = true;
                 employeeSignatureCell.WorksheetRow().Height = 24;
             }
@@ -122,15 +112,34 @@ namespace TimesheetGenerator.Web
             var anchor = drawing.Elements<Xdr.TwoCellAnchor>().Single(a =>
                 a.GetFirstChild<Xdr.Picture>()?.NonVisualPictureProperties?.NonVisualDrawingProperties?.Name?.Value == SignaturePictureName);
             anchor.EditAs = Xdr.EditAsValues.OneCell;
-            var marker = anchor.FromMarker!;
-            var offset = anchor.GetFirstChild<Xdr.Picture>()!.ShapeProperties!.Transform2D!.Offset!;
+            var transform = anchor.GetFirstChild<Xdr.Picture>()!.ShapeProperties!.Transform2D!;
             var ws = cell.Worksheet;
-            var left = ws.Columns(1, cell.Address.ColumnNumber - 1).Sum(ColumnWidthInPixels);
-            var top = ws.Rows(1, cell.Address.RowNumber - 1).Sum(row => row.Height);
             const long emusPerPixel = 9525;
             const long emusPerPoint = 12700;
-            offset.X = left * emusPerPixel + long.Parse(marker.ColumnOffset!.Text, CultureInfo.InvariantCulture);
-            offset.Y = (long)Math.Round(top * emusPerPoint) + long.Parse(marker.RowOffset!.Text, CultureInfo.InvariantCulture);
+            var width = transform.Extents!.Cx!.Value;
+            var height = transform.Extents.Cy!.Value;
+            var boxWidth = cell.MergedRange()!.Columns().Sum(col => ColumnWidthInPixels(col.WorksheetColumn())) * emusPerPixel;
+            var boxHeight = (long)Math.Round(cell.WorksheetRow().Height * emusPerPoint);
+            var x = (boxWidth - width) / 2;
+            var y = (boxHeight - height) / 2;
+
+            void SetMarker(Xdr.MarkerType marker, long dx, long dy)
+            {
+                var column = cell.Address.ColumnNumber;
+                long columnWidth;
+                while (dx >= (columnWidth = ColumnWidthInPixels(ws.Column(column)) * emusPerPixel))
+                {
+                    dx -= columnWidth;
+                    column++;
+                }
+                marker.ColumnId!.Text = (column - 1).ToString(CultureInfo.InvariantCulture);
+                marker.ColumnOffset!.Text = dx.ToString(CultureInfo.InvariantCulture);
+                marker.RowOffset!.Text = dy.ToString(CultureInfo.InvariantCulture);
+            }
+            SetMarker(anchor.FromMarker!, x, y);
+            SetMarker(anchor.ToMarker!, x + width, y + height);
+            transform.Offset!.X = ws.Columns(1, cell.Address.ColumnNumber - 1).Sum(ColumnWidthInPixels) * emusPerPixel + x;
+            transform.Offset.Y = (long)Math.Round(ws.Rows(1, cell.Address.RowNumber - 1).Sum(r => r.Height) * emusPerPoint) + y;
             drawing.Save();
         }
 

@@ -25,9 +25,9 @@ class TimesheetSignature extends HTMLElement {
         ink.lineCap = ink.lineJoin = 'round';
 
         const strokes = [];
-        let pointerId = null;
+        let contact = null;
         const updateControls = () => {
-            undo.disabled = clear.disabled = strokes.length === 0 || pointerId !== null;
+            undo.disabled = clear.disabled = strokes.length === 0 || contact !== null;
         };
         function paint(previous, point) {
             ink.beginPath();
@@ -60,28 +60,57 @@ class TimesheetSignature extends HTMLElement {
             stroke.push(point);
             paint(previous, point);
         }
-        canvas.onpointerdown = event => {
-            if (!event.isPrimary || event.button !== 0 || pointerId !== null) return;
-            pointerId = event.pointerId;
-            canvas.setPointerCapture(pointerId);
+        function begin(point) {
             strokes.push([]);
-            record(event, canvas.getBoundingClientRect());
+            record(point, canvas.getBoundingClientRect());
             updateControls();
+        }
+        function finish() {
+            contact = null;
+            updateControls();
+        }
+        canvas.onpointerdown = event => {
+            if (contact || !event.isPrimary || (event.pointerType === 'mouse' && event.button !== 0)) return;
+            contact = { pointerId: event.pointerId, type: event.pointerType };
+            begin(event);
+            // Touch and pen receive implicit capture. Only the mouse needs explicit capture.
+            if (event.pointerType === 'mouse') canvas.setPointerCapture?.(event.pointerId);
         };
         canvas.onpointermove = event => {
-            if (event.pointerId !== pointerId) return;
+            if (event.pointerId !== contact?.pointerId) return;
             const rect = canvas.getBoundingClientRect();
             // Fast curves can include several hardware samples in one browser event.
             for (const sample of event.getCoalescedEvents?.() ?? []) record(sample, rect);
             record(event, rect);
         };
-        const finish = event => {
-            if (event.pointerId !== pointerId) return;
+        const finishPointer = event => {
+            if (event.pointerId !== contact?.pointerId) return;
             if (event.type === 'pointerup') record(event, canvas.getBoundingClientRect());
-            pointerId = null;
-            updateControls();
+            finish();
         };
-        canvas.onpointerup = canvas.onpointercancel = canvas.onlostpointercapture = finish;
+        canvas.onpointerup = canvas.onpointercancel = canvas.onlostpointercapture = finishPointer;
+
+        // Some mobile browsers deliver finger movement as Touch Events. If both
+        // APIs fire, continue the same stroke using the native touch identifier.
+        const handleTouch = event => {
+            if (event.cancelable) event.preventDefault();
+            if (event.type === 'touchstart') {
+                if (contact && contact.type !== 'touch') return;
+                const touch = event.changedTouches[0];
+                const startedByPointer = contact !== null;
+                contact = { touchId: touch.identifier };
+                if (!startedByPointer) begin(touch);
+                return;
+            }
+            if (contact?.touchId === undefined) return;
+            const touch = Array.from(event.changedTouches).find(t => t.identifier === contact.touchId);
+            if (!touch) return;
+            if (event.type !== 'touchcancel') record(touch, canvas.getBoundingClientRect());
+            if (event.type !== 'touchmove') finish();
+        };
+        for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+            canvas.addEventListener(type, handleTouch, { passive: false });
+        }
         undo.onclick = () => {
             strokes.pop();
             ink.clearRect(0, 0, canvas.width, canvas.height);

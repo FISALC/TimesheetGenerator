@@ -1,9 +1,123 @@
+// Store strokes in pad coordinates so replay and export are independent of screen density.
+const padWidth = 720;
+const padHeight = 360;
+const ballpointInks = {
+    'Deep Blue': 'rgba(25, 51, 115, 0.94)',
+    'Black': 'rgba(24, 24, 24, 0.94)'
+};
+let signaturePaletteId = 0;
+
+class BallpointStroke {
+    constructor(unit) {
+        this.unit = unit; // Pad units per CSS pixel at pen-down.
+        this.points = [];
+        this.speed = 0.35;
+        this.pressure = 0.5;
+    }
+
+    add(sample, time, rect, isPen) {
+        const x = (sample.clientX - rect.left) * padWidth / rect.width;
+        const y = (sample.clientY - rect.top) * padHeight / rect.height;
+        const previous = this.points.at(-1);
+        const distance = previous ? Math.hypot(x - previous.x, y - previous.y) : 0;
+        const travel = distance / this.unit;
+        if (previous && travel < 0.3) return;
+
+        // Filter in physical travel distance so coalesced samples don't change the feel.
+        const blend = 1 - Math.exp(-travel / 4);
+        if (previous) {
+            const elapsed = Math.max(1, time - previous.time);
+            this.speed += blend * (Math.min(3, travel / elapsed) - this.speed);
+        }
+        if (isPen && sample.pressure > 0) this.pressure = sample.pressure;
+        const target = this.unit * (0.42 + 0.65 / (1 + 1.7 * this.speed)) * (0.64 + 0.72 * this.pressure);
+        const radius = previous ? previous.radius + blend * (target - previous.radius) : target;
+        this.points.push({ x, y, radius, time, length: (previous?.length ?? 0) + distance });
+    }
+
+    // Trace a ribbon around midpoint quadratic curves. Sampling the curves also
+    // lets a sparse mouse event taper over the same distance as dense pen input.
+    outline(lifted, from = 0, until = this.points.length) {
+        const first = this.points[0];
+        const last = this.points.at(-1);
+        if (first === last) {
+            const path = new Path2D();
+            path.arc(first.x, first.y, first.radius, 0, Math.PI * 2);
+            return path;
+        }
+
+        let start = from ? midpoint(this.points[from - 1], this.points[from]) : first;
+        const dabs = [];
+        const unit = this.unit;
+        const taperLength = Math.min(8 * unit, last.length * 0.45);
+        for (let i = from; i < until; i++) {
+            const control = this.points[i];
+            const next = this.points[i + 1];
+            const end = next ? midpoint(control, next) : last;
+            const steps = Math.max(1, Math.ceil((end.length - start.length) / (2 * unit)));
+            for (let j = i === from ? 0 : 1; j <= steps; j++) {
+                const t = j / steps, u = 1 - t;
+                const a = u * u, b = 2 * u * t, c = t * t;
+                const x = a * start.x + b * control.x + c * end.x;
+                const y = a * start.y + b * control.y + c * end.y;
+                const length = a * start.length + b * control.length + c * end.length;
+                const entry = Math.min(1, 0.6 + 0.4 * length / (3 * unit));
+                const exit = lifted ? Math.min(1, 0.23 + 0.77 * (last.length - length) / taperLength) : 1;
+                const radius = (a * start.radius + b * control.radius + c * end.radius) * Math.min(entry, exit);
+                dabs.push({ x, y, radius });
+            }
+            start = end;
+        }
+        return inkRibbon(dabs);
+    }
+}
+
+function midpoint(a, b) {
+    return {
+        x: (a.x + b.x) / 2, y: (a.y + b.y) / 2,
+        radius: (a.radius + b.radius) / 2, length: (a.length + b.length) / 2
+    };
+}
+
+// Trace the two edges in one winding. Round caps at tight bends preserve the
+// footprint of the pen ball when a stroke doubles back over itself.
+function inkRibbon(dabs) {
+    const path = new Path2D();
+    const right = [];
+    const caps = [dabs[0], dabs.at(-1)];
+    let lastNx = 0, lastNy = 0;
+
+    function edge(point, nx, ny) {
+        path.lineTo(point.x - nx * point.radius, point.y - ny * point.radius);
+        right.push(point.x + nx * point.radius, point.y + ny * point.radius);
+    }
+
+    for (let i = 1; i < dabs.length; i++) {
+        const from = dabs[i - 1], to = dabs[i];
+        const dx = to.x - from.x, dy = to.y - from.y;
+        const distance = Math.hypot(dx, dy);
+        if (!distance) continue;
+        const nx = -dy / distance, ny = dx / distance;
+        if (i > 1 && nx * lastNx + ny * lastNy < 0.9) caps.push(from);
+        edge(from, nx, ny);
+        edge(to, nx, ny);
+        lastNx = nx;
+        lastNy = ny;
+    }
+    for (let i = right.length - 2; i >= 0; i -= 2) path.lineTo(right[i], right[i + 1]);
+    path.closePath();
+    for (const point of caps) {
+        path.moveTo(point.x + point.radius, point.y);
+        path.arc(point.x, point.y, point.radius, 0, Math.PI * 2);
+    }
+    return path;
+}
 class TimesheetSignature extends HTMLElement {
     connectedCallback() {
         if (this.canvas) return;
         const canvas = document.createElement('canvas');
-        canvas.width = 1440;
-        canvas.height = 720;
+        canvas.width = padWidth * 2;
+        canvas.height = padHeight * 2;
         canvas.setAttribute('aria-label', 'Draw your employee signature');
         canvas.setAttribute('aria-describedby', 'draw-signature-hint');
         const surface = document.createElement('div');
@@ -20,92 +134,132 @@ class TimesheetSignature extends HTMLElement {
         controls.append(undo, clear);
         this.append(surface, controls);
         this.canvas = canvas;
-        const ink = canvas.getContext('2d', { willReadFrequently: true });
-        ink.strokeStyle = ink.fillStyle = '#202033';
-        ink.lineCap = ink.lineJoin = 'round';
-
+        const ink = canvas.getContext('2d');
+        ink.scale(canvas.width / padWidth, canvas.height / padHeight);
+        const backing = document.createElement('canvas');
+        backing.width = canvas.width;
+        backing.height = canvas.height;
+        const settledInk = backing.getContext('2d');
+        settledInk.scale(backing.width / padWidth, backing.height / padHeight);
+        const palette = document.createElement('div');
+        palette.className = 'ts-ink-palette';
+        palette.setAttribute('role', 'radiogroup');
+        palette.setAttribute('aria-label', 'Ink color');
+        palette.append('Ink');
+        const groupName = 'signature-ink-' + ++signaturePaletteId;
+        this.inkColor = ballpointInks['Deep Blue'];
+        ink.fillStyle = settledInk.fillStyle = this.inkColor;
+        for (const [name, color] of Object.entries(ballpointInks)) {
+            const label = document.createElement('label');
+            label.title = name;
+            const swatch = document.createElement('input');
+            swatch.type = 'radio';
+            swatch.name = groupName;
+            swatch.value = name;
+            swatch.setAttribute('aria-label', name);
+            swatch.style.setProperty('--swatch-color', color);
+            swatch.checked = color === this.inkColor;
+            swatch.onchange = () => {
+                this.inkColor = color;
+                ink.fillStyle = settledInk.fillStyle = color;
+                replay();
+            };
+            label.append(swatch);
+            palette.append(label);
+        }
+        controls.prepend(palette);
+        let settledPoints = 0;
         const strokes = [];
+        this.strokes = strokes;
         let contact = null;
+        let frame = 0;
         const updateControls = () => {
             undo.disabled = clear.disabled = strokes.length === 0 || contact !== null;
         };
-        function paint(previous, point) {
-            ink.beginPath();
-            if (!previous) {
-                ink.arc(point.x, point.y, point.width / 2, 0, Math.PI * 2);
-                ink.fill();
-                return;
+        function replay() {
+            settledInk.clearRect(0, 0, padWidth, padHeight);
+            for (const stroke of strokes) {
+                if (stroke.path) settledInk.fill(stroke.path);
             }
-            ink.lineWidth = (previous.width + point.width) / 2;
-            ink.moveTo(previous.x, previous.y);
-            ink.lineTo(point.x, point.y);
-            ink.stroke();
+            settledPoints = 0;
+            schedulePaint();
         }
-        function record(event, rect) {
+        function paint() {
+            frame = 0;
+            ink.clearRect(0, 0, padWidth, padHeight);
+            // Keep only the moving tip live. Long strokes and earlier pen lifts
+            // then cost the same per frame as the first few letters.
+            const stroke = contact?.stroke;
+            if (stroke && stroke.points.length - settledPoints > 64) {
+                const end = stroke.points.length - 1;
+                settledInk.fill(stroke.outline(false, settledPoints, end));
+                settledPoints = end;
+            }
+            ink.drawImage(backing, 0, 0, padWidth, padHeight);
+            if (stroke) ink.fill(stroke.outline(false, settledPoints));
+        }
+        function schedulePaint() {
+            if (!frame) frame = requestAnimationFrame(paint);
+        }
+        function begin(sample, time, id, type) {
+            const rect = canvas.getBoundingClientRect();
             if (!rect.width || !rect.height) return;
-            const stroke = strokes[strokes.length - 1];
-            const previous = stroke[stroke.length - 1];
-            const scale = canvas.width / rect.width;
-            const point = {
-                x: (event.clientX - rect.left) * scale,
-                y: (event.clientY - rect.top) * canvas.height / rect.height,
-                width: 2.2 * scale
-            };
-            if (previous && point.x === previous.x && point.y === previous.y) return;
-            if (event.pointerType === 'pen') {
-                // A pen reports zero pressure on lift. Keep its last width to the endpoint.
-                if (event.pressure > 0) point.width *= 0.65 + 0.7 * event.pressure;
-                else if (previous) point.width = previous.width;
-            }
-            stroke.push(point);
-            paint(previous, point);
-        }
-        function begin(point) {
-            strokes.push([]);
-            record(point, canvas.getBoundingClientRect());
+            const stroke = new BallpointStroke(padWidth / rect.width);
+            stroke.add(sample, time, rect, type === 'pen');
+            contact = { id, type, stroke };
+            strokes.push(stroke);
+            schedulePaint();
             updateControls();
         }
         function finish() {
+            contact.stroke.path = contact.stroke.outline(true);
             contact = null;
+            replay();
             updateControls();
         }
         canvas.onpointerdown = event => {
             if (contact || !event.isPrimary || (event.pointerType === 'mouse' && event.button !== 0)) return;
-            contact = { pointerId: event.pointerId, type: event.pointerType };
-            begin(event);
-            // Touch and pen receive implicit capture. Only the mouse needs explicit capture.
-            if (event.pointerType === 'mouse') canvas.setPointerCapture?.(event.pointerId);
+            begin(event, event.timeStamp, event.pointerId, event.pointerType);
+            if (contact) canvas.setPointerCapture?.(event.pointerId);
         };
-        canvas.onpointermove = event => {
-            if (event.pointerId !== contact?.pointerId) return;
+        const recordPointer = event => {
+            if (event.pointerId !== contact?.id || contact.type === 'native-touch') return;
             const rect = canvas.getBoundingClientRect();
-            // Fast curves can include several hardware samples in one browser event.
-            for (const sample of event.getCoalescedEvents?.() ?? []) record(sample, rect);
-            record(event, rect);
+            if (!rect.width || !rect.height) return;
+            for (const sample of event.getCoalescedEvents?.() ?? []) {
+                contact.stroke.add(sample, sample.timeStamp, rect, contact.type === 'pen');
+            }
+            contact.stroke.add(event, event.timeStamp, rect, contact.type === 'pen');
+            schedulePaint();
         };
-        const finishPointer = event => {
-            if (event.pointerId !== contact?.pointerId) return;
-            if (event.type === 'pointerup') record(event, canvas.getBoundingClientRect());
+        canvas.onpointermove = recordPointer;
+        canvas.onpointerup = canvas.onpointercancel = canvas.onlostpointercapture = event => {
+            if (event.pointerId !== contact?.id || contact.type === 'native-touch') return;
+            if (event.type === 'pointerup') recordPointer(event);
             finish();
         };
-        canvas.onpointerup = canvas.onpointercancel = canvas.onlostpointercapture = finishPointer;
 
-        // Some mobile browsers deliver finger movement as Touch Events. If both
-        // APIs fire, continue the same stroke using the native touch identifier.
+        // Some mobile browsers also dispatch native touch events. Let that stream
+        // take over its pointer stroke, retaining the initial sample exactly once.
         const handleTouch = event => {
             if (event.cancelable) event.preventDefault();
             if (event.type === 'touchstart') {
-                if (contact && contact.type !== 'touch') return;
                 const touch = event.changedTouches[0];
-                const startedByPointer = contact !== null;
-                contact = { touchId: touch.identifier };
-                if (!startedByPointer) begin(touch);
+                if (!contact) begin(touch, event.timeStamp, touch.identifier, 'native-touch');
+                else if (contact.type === 'touch') {
+                    contact.type = 'native-touch';
+                    contact.id = touch.identifier;
+                }
                 return;
             }
-            if (contact?.touchId === undefined) return;
-            const touch = Array.from(event.changedTouches).find(t => t.identifier === contact.touchId);
+            if (contact?.type !== 'native-touch') return;
+            const touch = Array.from(event.changedTouches).find(t => t.identifier === contact.id);
             if (!touch) return;
-            if (event.type !== 'touchcancel') record(touch, canvas.getBoundingClientRect());
+            const rect = canvas.getBoundingClientRect();
+            if (event.type !== 'touchcancel' && rect.width && rect.height) {
+                contact.stroke.add(touch, event.timeStamp, rect, false);
+                schedulePaint();
+            }
             if (event.type !== 'touchmove') finish();
         };
         for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
@@ -113,27 +267,34 @@ class TimesheetSignature extends HTMLElement {
         }
         undo.onclick = () => {
             strokes.pop();
-            ink.clearRect(0, 0, canvas.width, canvas.height);
-            for (const stroke of strokes) stroke.forEach((point, i) => paint(stroke[i - 1], point));
+            replay();
             updateControls();
         };
         clear.onclick = () => {
             strokes.length = 0;
-            ink.clearRect(0, 0, canvas.width, canvas.height);
+            replay();
             updateControls();
         };
         updateControls();
     }
 
     async getPng() {
-        const cropped = cropSignature(this.canvas);
+        if (!this.strokes.length) return null;
+        const output = document.createElement('canvas');
+        output.width = padWidth * 4;
+        output.height = padHeight * 4;
+        const ink = output.getContext('2d', { willReadFrequently: true });
+        ink.scale(4, 4);
+        ink.fillStyle = this.inkColor;
+        for (const stroke of this.strokes) ink.fill(stroke.path ?? stroke.outline(true));
+        const cropped = cropSignature(output, output.width, output.height);
         if (!cropped) return null;
         const png = await new Promise(resolve => cropped.toBlob(resolve, 'image/png'));
         return new Uint8Array(await png.arrayBuffer());
     }
 }
 
-function cropSignature(canvas) {
+function cropSignature(canvas, maxWidth = 880, maxHeight = 240) {
     const { width, height } = canvas;
     const pixels = canvas.getContext('2d').getImageData(0, 0, width, height).data;
     let left = width, right = -1, top = height, bottom = -1;
@@ -149,7 +310,7 @@ function cropSignature(canvas) {
     if (right < left) return null;
     const inkWidth = right - left + 1;
     const inkHeight = bottom - top + 1;
-    const scale = Math.min(1, 880 / inkWidth, 240 / inkHeight);
+    const scale = Math.min(1, maxWidth / inkWidth, maxHeight / inkHeight);
     const cropped = document.createElement('canvas');
     cropped.width = Math.max(1, Math.round(inkWidth * scale));
     cropped.height = Math.max(1, Math.round(inkHeight * scale));

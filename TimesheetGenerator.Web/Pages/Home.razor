@@ -419,6 +419,50 @@
         cursor: crosshair;
     }
     .ts-signature-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+    .ts-ink-palette {
+        display: inline-flex;
+        align-items: center;
+        font-size: 0.85rem;
+    }
+    .ts-ink-palette label {
+        display: grid;
+        place-items: center;
+        width: 44px;
+        height: 44px;
+        margin: 0;
+        cursor: pointer;
+    }
+    .ts-ink-palette input {
+        appearance: none;
+        display: grid;
+        place-items: center;
+        width: 22px;
+        height: 22px;
+        margin: 0;
+        border: 0;
+        border-radius: 50%;
+        background: var(--swatch-color);
+        cursor: pointer;
+    }
+    .ts-ink-palette input:checked::after {
+        content: "";
+        width: 6px;
+        height: 11px;
+        border: solid white;
+        border-width: 0 2px 2px 0;
+        transform: translateY(-1px) rotate(45deg);
+    }
+    .ts-ink-palette input:focus-visible {
+        outline: 2px solid #6425a8;
+        outline-offset: 3px;
+    }
+    @@media (forced-colors: active) {
+        .ts-ink-palette input {
+            forced-color-adjust: none;
+            border: 1px solid CanvasText;
+        }
+        .ts-ink-palette input:focus-visible { outline-color: Highlight; }
+    }
     .ts-signature-controls button {
         min-height: 44px;
         padding: 4px 10px;
